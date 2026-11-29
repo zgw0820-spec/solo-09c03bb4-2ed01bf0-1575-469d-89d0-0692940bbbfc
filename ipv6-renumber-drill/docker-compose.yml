@@ -1,0 +1,53 @@
+services:
+  upstream:
+    build:
+      context: .
+      args:
+        SERVICE_DIR: upstream
+    environment:
+      PORT: "8081"
+    ports:
+      - "8081:8081"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8081/health')"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  ra-service:
+    build:
+      context: .
+      args:
+        SERVICE_DIR: ra_service
+    environment:
+      PORT: "8080"
+      UPSTREAM_URL: "http://upstream:8081"
+    ports:
+      - "8080:8080"
+    depends_on:
+      upstream:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health')"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
+
+  terminal:
+    build:
+      context: .
+      args:
+        SERVICE_DIR: terminal
+    environment:
+      PORT: "8080"
+      RA_SERVICE_URL: "http://ra-service:8080"
+    ports:
+      - "8082:8080"
+    depends_on:
+      ra-service:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/health')"]
+      interval: 3s
+      timeout: 2s
+      retries: 20
