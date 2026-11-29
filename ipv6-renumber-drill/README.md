@@ -24,7 +24,7 @@ ICMPv6 RA 的二进制编码/解码，含 IPv6 伪首部 ICMPv6 校验和。容�
 stable ──(上游确认新路由)──> switched ──(旧前缀 valid 到期)──> completed
 ```
 
-- **stable**：RA 仅含旧前缀，寿命取网管配置。
+- **stable**：RA 仅含旧前缀，寿命取网管配置，但实发前必须先获得上游保留确认。
 - **switched**：同一份 RA 同时携带
   - 新前缀：preferred/valid 按网管配置，从首次实发起按 wall-clock 递减；
   - 旧前缀：`preferred_lifetime` 恒为 **0**（地址立即降级 deprecated，旧会话
@@ -32,17 +32,37 @@ stable ──(上游确认新路由)──> switched ──(旧前缀 valid 到�
     时刻**单调递减，切换后任何通告不得延长。
 - **completed**：旧前缀 valid 到期，调用上游 DELETE 撤旧路由，RA 只剩新前缀。
 
+### 清扫与通告的寿命衔接（核心修复）
+
+上游的到期清扫曾从**路由登记时刻**起算寿命，会在 RA 承诺到期前撤掉旧路由，
+甚至在首份新前缀 RA 发出前扫掉新路由。修复后的衔接规则：
+
+1. **登记不起算寿命**：`POST /routes` 只建立/确认路由，`commit_expiry_mono`
+   留空；未获得任何保留确认的路由，`expire-sweep` 一律保留（响应里的
+   `retained_uncommitted` 可核对），因此"已确认但等首份 RA"的新路由不会被误撤。
+2. **实发前逐路由确认**：网关每次实发 RA 前，按拟通告的 valid 秒数调用
+   `POST /routes/{id}/commit`；上游按自身时钟记账，确认只延长不缩短，
+   并可通过 `POST /control/max-retention?seconds=N` 统一封顶。
+3. **通告不超出确认**：网关只按实际确认到的期限渲染 RA（`state.cap_view`）；
+   确认失败但此前有确认时沿用最近一次确认，**从未获得确认时通告寿命为 0**。
+4. **两套到期时刻解耦**：状态机的"切换前承诺到期"决定何时撤旧（不受切换后
+   短确认影响）；网关侧"最近确认到期"只用于 RA 渲染封顶。
+5. **新前缀从首份实发起算**：`new_first_sent_at` 只在首份"实发且带正寿命"的
+   RA 后记录；零确认产生的 0 寿命 RA 不做起算点。
+6. **到期能撤路**：`expire-sweep` 只撤"已确认且确认期限到期"的 active 路由；
+   网关自身也在旧承诺到期时主动 DELETE。
+
 ### 关键规则的落实
 
 1. **上游确认闸门**：`POST /renumber/start` 先向上游申请新路由，只有收到
    `accepted=true` 的确认才 `switch()`；确认未到/失败（HTTP 非 201、连接错误、
    故障注入）一律保持 stable，终端继续收到原通告。
 2. **旧 valid 承诺不可延长**：切换前每次实发 RA 刷新
-   `old_commit_expiry = 发送时刻 + 当时 valid`；切换后 valid 永远由
+   `old_commit_expiry = 发送时刻 + 当时实发 valid`；切换后 valid 永远由
    `old_commit_expiry - now` 计算，只减不增。
 3. **切换前生成未发送的 RA**：`outbox` 暂存的只记录"生成意图与当时阶段"，
-   不保存旧字节；切换后 flush 时按发送时刻的权威状态**重新渲染**，因此同样
-   遵守 switched 规则（旧 preferred=0、双前缀）。
+   不保存旧字节；切换后 flush 时走与即时发送相同的完整管线（上游确认 →
+   封顶 → 按发送时刻权威状态重渲染），因此同样遵守 switched 规则。
 4. **到期撤路**：每次请求惰性检查到期（也可 `POST /admin/tick` 主动驱动），
    到期即转 completed 并 DELETE 上游旧路由。
 
@@ -95,10 +115,29 @@ curl -X POST http://localhost:8082/solicit
 curl http://localhost:8080/state           # 状态机视图、旧前缀剩余秒数、撤路事件
 ```
 
-### 5. 查看上游路由
+### 5. 查看上游路由与清扫衔接
 
 ```bash
-curl http://localhost:8081/routes          # 新旧并存 active；到期后旧路由 withdrawn
+# 路由记录含 committed / commit_expiry_mono / valid_remaining_seconds
+curl http://localhost:8081/routes | python3 -m json.tool
+# 手动驱动上游清扫：只撤"已确认且到期"的路由；
+# 从未确认的路由（如等首份 RA 的新路由）出现在 retained_uncommitted
+curl -X POST http://localhost:8081/routes/expire-sweep
+```
+
+### 5b. 故障注入：上游保留封顶 / 确认失败（验证通告不超出确认）
+
+```bash
+# 上游把每次保留确认统一封顶为 5 秒：网关 RA 的 valid 不得超过 5
+curl -X POST "http://localhost:8081/control/max-retention?seconds=5"
+curl -X POST http://localhost:8082/solicit
+curl http://localhost:8080/state     # upstream_confirmation 里可见 capped=true
+curl -X POST http://localhost:8081/control/max-retention   # 取消封顶
+
+# 确认故障：未获新确认时沿用旧确认；从未确认则 RA 寿命为 0
+curl -X POST "http://localhost:8081/control/commit-failure?fail=true"
+curl -X POST http://localhost:8082/solicit
+curl -X POST "http://localhost:8081/control/commit-failure?fail=false"
 ```
 
 ### 6. 发件箱（切换前生成未发送的 RA）
@@ -131,9 +170,13 @@ PYTHONPATH=. python3 -m unittest discover -s tests -v
 ```
 
 - `tests/test_ra_codec.py`：RA 编解码、独立实现的校验和复核、坏报文拒绝。
-- `tests/test_state_machine.py`：状态机全部寿命规则（含旧 valid 只减不增）。
+- `tests/test_state_machine.py`：状态机全部寿命规则（含旧 valid 只减不增、
+  新前缀首发起算、0 寿命 RA 不起算、`cap_view` 零确认/封顶规则）。
+- `tests/test_upstream.py`：登记不起算寿命、commit 记账与只延长不缩短、
+  封顶与故障注入、清扫保留未确认路由、到期撤路。
 - `tests/test_integration.py`：三服务 ASGI 内存组网的端到端流程，覆盖上游
-  失败保护、切换形态、发件箱重渲染、到期撤路、终端地址状态迁移。
+  失败保护、切换形态、发件箱重渲染、到期撤路、清扫衔接、确认封顶/失败回退、
+  零确认零通告、终端地址状态迁移。
 
 ## 需求对照
 
@@ -144,7 +187,11 @@ PYTHONPATH=. python3 -m unittest discover -s tests -v
 | 确认未到/失败时终端仍收原通告 | 故障注入测试 + 失败保持 stable |
 | 切换后同一份 RA 给新首选前缀、旧首选置零 | `state.render_prefixes()` switched 分支 |
 | 旧 valid 按实发承诺最晚到期时刻递减、到期才撤路 | `old_commit_expiry` + `tick_expiry` + 上游 DELETE |
-| 切换前生成未发送的 RA 遵守切换后规则 | `outbox.stage/flush` 发送时重渲染 |
+| 清扫把路由保留到实发 RA 承诺的有效期结束、到期能撤 | 上游 `commit`/`expire-sweep`：未确认保留、已确认到期才撤 |
+| 已确认新路由等首份新前缀 RA 时保留，寿命从首发实发起算 | 登记不记账 + `retained_uncommitted` + `new_first_sent_at` |
+| 通告不得超出上游已确认期限（未确认则 0 寿命） | `_commit_retention` + `state.cap_view` + 封顶/失败注入 |
+| 换址后旧前缀沿用切换前实发承诺的最晚期限 | 状态机 `old_commit_expiry` 与确认到期双字段解耦 |
+| 切换前生成未发送的 RA 遵守切换后规则 | `outbox.stage/flush` 走完整确认管线后重渲染 |
 | Docker Compose 启动 | `docker-compose.yml` + 共享 `Dockerfile` |
 | 触发换址/查看实收 RA/查看上游路由 API 示例 | 本文件 + `examples/drill.sh` |
 

@@ -45,8 +45,24 @@ curl -s -X POST "$TERM/solicit" | j
 echo "-- 终端 SLAAC 地址状态（旧 deprecated 保旧会话，新 preferred 接新会话） --"
 curl -s "$TERM/status" | j
 
-echo "########## 6. 查看上游路由（新旧并存，均 active） ##########"
+echo "########## 6. 查看上游路由与清扫衔接（登记不起算寿命，未确认路由清扫保留） ##########"
 curl -s "$UP/routes" | j
+echo "-- 立即清扫：此时两条路由都已有 RA 保留确认且未到期，swept 应为空 --"
+curl -s -X POST "$UP/routes/expire-sweep" | j
+
+echo "########## 6b. 故障注入：上游保留封顶，验证通告不超出已确认期限 ##########"
+curl -s -X POST "$UP/control/max-retention?seconds=5" >/dev/null
+curl -s -X POST "$TERM/solicit" \
+  | python3 -c 'import json,sys;d=json.load(sys.stdin);print("封顶后 RA 寿命:",[(o["prefix"],o["valid_lifetime"],o["preferred_lifetime"]) for o in d["prefix_options"]])'
+curl -s "$RA/state" \
+  | python3 -c 'import json,sys;d=json.load(sys.stdin);print("最近确认明细:",d["upstream_confirmation"]["last_confirmations"])'
+curl -s -X POST "$UP/control/max-retention" >/dev/null   # 取消封顶
+
+echo "########## 6c. 故障注入：保留确认失败，未确认则零寿命、有旧确认则沿用 ##########"
+curl -s -X POST "$UP/control/commit-failure?fail=true" >/dev/null
+curl -s -X POST "$TERM/solicit" \
+  | python3 -c 'import json,sys;d=json.load(sys.stdin);print("确认失败后 RA 寿命:",[(o["prefix"],o["valid_lifetime"]) for o in d["prefix_options"]])'
+curl -s -X POST "$UP/control/commit-failure?fail=false" >/dev/null
 
 echo "########## 7. 发件箱：演示切换前生成未发送的 RA 遵守切换后规则 ##########"
 # 重新配置回 stable 以便制造"切换前暂存"场景
@@ -67,5 +83,6 @@ curl -s -X POST "$TERM/solicit" >/dev/null    # 触发惰性到期检查
 curl -s "$RA/state" | j
 echo "-- 到期后 RA 只剩新前缀 --"
 curl -s -X POST "$TERM/solicit" | j
-echo "-- 上游旧路由 withdrawn --"
+echo "-- 上游自身清扫：旧路由已 withdrawn；新路由确认未到期仍 active --"
+curl -s -X POST "$UP/routes/expire-sweep" | j
 curl -s "$UP/routes" | j
